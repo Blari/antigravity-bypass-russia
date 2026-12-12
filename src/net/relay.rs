@@ -829,6 +829,24 @@ pub fn load_if_index() -> u32 {
     0
 }
 
+fn resolver_interface(policy: RoutePolicy, configured: impl FnOnce() -> u32) -> u32 {
+    match policy {
+        RoutePolicy::Physical => configured(),
+        #[cfg(any(windows, target_os = "macos"))]
+        RoutePolicy::System => 0,
+    }
+}
+
+/// Probe DoH on the same route as the relay. Without a configured interface,
+/// Windows and macOS must let the OS choose, including when a VPN is active.
+pub fn diagnostic_interface() -> Result<u32, String> {
+    #[cfg(any(windows, target_os = "macos"))]
+    let interface = resolver_interface(load_route_policy()?, load_if_index);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let interface = super::egress::detect().map(|e| e.if_index).unwrap_or(0);
+    Ok(interface)
+}
+
 pub fn load_upstream_servers() -> Vec<Ipv4Addr> {
     if let Ok(lock) = UPSTREAM_CACHE.read() {
         if let Some(cached) = lock.as_ref() {
@@ -1092,11 +1110,7 @@ fn relay(query: &[u8], policy: RoutePolicy) -> Option<Vec<u8>> {
         return Some(reply);
     }
 
-    let if_index = match policy {
-        RoutePolicy::Physical => load_if_index(),
-        #[cfg(any(windows, target_os = "macos"))]
-        RoutePolicy::System => 0,
-    };
+    let if_index = resolver_interface(policy, load_if_index);
     match resolvers::resolve_best(query, if_index) {
         Some(hit) => {
             log_line(&format!(
@@ -1201,6 +1215,17 @@ fn probe_local_dns() -> std::io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolver_interface_respects_the_relay_route_and_an_unconfigured_client() {
+        assert_eq!(resolver_interface(RoutePolicy::Physical, || 15), 15);
+        assert_eq!(resolver_interface(RoutePolicy::Physical, || 0), 0);
+        #[cfg(any(windows, target_os = "macos"))]
+        assert_eq!(
+            resolver_interface(RoutePolicy::System, || panic!("stale interface")),
+            0
+        );
+    }
 
     #[test]
     fn agent_hosts_get_verified_pins_and_other_queries_fall_through() {

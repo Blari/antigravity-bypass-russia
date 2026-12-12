@@ -595,8 +595,7 @@ pub fn collect() -> Value {
         (
             "dns_capabilities".into(),
             Box::new(|| {
-                let interface = net::egress::detect().map(|e| e.if_index).unwrap_or(0);
-                match net::resolvers::capabilities(interface) {
+                match net::relay::diagnostic_interface().and_then(net::resolvers::capabilities) {
                     Ok(rows) => {
                         json!({"status": "ok", "providers": rows, "scope": "DNS substitution per domain; not model access"})
                     }
