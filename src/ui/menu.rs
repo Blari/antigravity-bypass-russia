@@ -1742,6 +1742,9 @@ fn model_explanation(state: crate::model_status::State) -> Option<&'static str> 
             "Google запросил верификацию аккаунта (ограничение на стороне аккаунта, не ошибка обхода). \
              Пройдите проверку в аккаунте Google или используйте другой аккаунт; Issue создавать не нужно.",
         ),
+        State::AccountRegionBlocked => Some(
+            "Google отклонил вход по региону при выборе плана Antigravity. Проверьте страну аккаунта на https://policies.google.com/terms.",
+        ),
         State::AccountIneligible => Some(
             "Google отклонил сам аккаунт (not eligible for Gemini Code Assist). \
              Это ограничение на стороне аккаунта Google, а не патчера — попробуйте другой Google-аккаунт.",
@@ -1767,6 +1770,7 @@ fn report_stop_warning(state: crate::model_status::State) -> Option<&'static str
         return None;
     }
     match state {
+        State::AccountRegionBlocked => model_explanation(state),
         State::LicenseRequired => Some(
             "В журнале обнаружена ошибка лицензии Google (#3501 / SUBSCRIPTION_REQUIRED). \
              Это ограничение аккаунта Google, а не ошибка обхода.",
@@ -2389,6 +2393,7 @@ fn diagnosis_covers_model_state(
     let expected_id = match state {
         State::LicenseRequired => "account_license_3501",
         State::VerificationRequired => "account_verification_required",
+        State::AccountRegionBlocked => "account_region_blocked",
         State::AccountIneligible => "account_ineligible",
         State::RateLimited => "account_rate_limited",
         State::DeadLocalProxy => "dead_local_proxy",
@@ -2885,6 +2890,7 @@ mod diagnostics_ui_tests {
         for state in [
             State::LicenseRequired,
             State::VerificationRequired,
+            State::AccountRegionBlocked,
             State::AccountIneligible,
         ] {
             assert!(report_stop_warning(state).is_some(), "{state:?}");

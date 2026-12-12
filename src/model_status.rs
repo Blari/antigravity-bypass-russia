@@ -21,6 +21,7 @@ pub enum State {
     Unreadable,
     StreamStarted,
     RegionBlocked,
+    AccountRegionBlocked,
     AccountIneligible,
     VerificationRequired,
     LicenseRequired,
@@ -33,7 +34,10 @@ impl State {
     pub fn is_account_restriction(self) -> bool {
         matches!(
             self,
-            Self::LicenseRequired | Self::VerificationRequired | Self::AccountIneligible
+            Self::LicenseRequired
+                | Self::VerificationRequired
+                | Self::AccountIneligible
+                | Self::AccountRegionBlocked
         )
     }
 }
@@ -73,6 +77,7 @@ impl Observation {
             State::Unreadable => "Журналы недоступны",
             State::StreamStarted => "В журнале: начало ответа",
             State::RegionBlocked => "В журнале: отказ по региону",
+            State::AccountRegionBlocked => "Региональный отказ при выборе плана Antigravity",
             State::AccountIneligible => "В журнале: аккаунт не допущен (не баг)",
             State::VerificationRequired => "В журнале: нужна верификация (аккаунт)",
             State::LicenseRequired => "В журнале: лицензия #3501 (не баг)",
@@ -86,6 +91,7 @@ impl Observation {
             self.state,
             State::Unreadable
                 | State::RegionBlocked
+                | State::AccountRegionBlocked
                 | State::AccountIneligible
                 | State::VerificationRequired
                 | State::LicenseRequired
@@ -335,6 +341,30 @@ fn mentions_antigravity_or_cloudcode(message: &str) -> bool {
         || message.contains("streamgeneratecontent")
 }
 
+fn is_region_refusal(text: &str) -> bool {
+    text.contains("not available in your location")
+        || text.contains("not currently available in your location")
+        || text.contains("not available in your region")
+        || text.contains("not currently available in your region")
+        || text.contains("unsupported location")
+        || text.contains("user location is not supported")
+        || text.contains("not supported in your region")
+        || text.contains("region is not supported")
+}
+
+// App 2.40 logs the RPC URL separately. Only trust the displayed personal
+// refusal when no plan is available, not arbitrary log text or hidden offers.
+fn is_plan_region_refusal(message: &str) -> bool {
+    message
+        .strip_prefix("plans of the unified session: 0 listed; personal lookup ")
+        .and_then(|lookup| lookup.split(';').next())
+        .and_then(|personal| personal.split_once("refusal=\""))
+        .and_then(|(_, value)| value.split_once('"'))
+        .is_some_and(|(reason, rest)| {
+            rest.starts_with(", shown=true)") && is_region_refusal(reason)
+        })
+}
+
 #[cfg(test)]
 fn event(line: &str, now: i64, offset: time::UtcOffset) -> Option<Event> {
     event_within(line, now, offset, FRESH_SECONDS, false)
@@ -404,12 +434,6 @@ fn event_within(
         || message.contains("econnrefused");
     let dead_local_proxy =
         loopback && ((message.contains("proxyconnect") && (refused || error)) || (rpc && refused));
-    let is_region_text = message.contains("not available in your location")
-        || message.contains("not available in your region")
-        || message.contains("unsupported location")
-        || message.contains("user location is not supported")
-        || message.contains("not supported in your region")
-        || message.contains("region is not supported");
     let is_ineligible_text = message.contains("not eligible for gemini code assist")
         || message.contains("not eligible")
         || message.contains("ineligible");
@@ -423,7 +447,9 @@ fn event_within(
 
     let state = if dead_local_proxy {
         State::DeadLocalProxy
-    } else if rpc && error && is_region_text {
+    } else if is_plan_region_refusal(&message) {
+        State::AccountRegionBlocked
+    } else if rpc && error && is_region_refusal(&message) {
         State::RegionBlocked
     } else if rpc && error && is_ineligible_text {
         State::AccountIneligible
@@ -672,6 +698,56 @@ mod tests {
             assert_eq!(parse(s), None, "{s}");
         }
     }
+    #[test]
+    fn plan_region_refusal_is_recognized_without_an_rpc_on_the_same_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("language_server.log");
+        let plans = concat!(
+            "ERROR: logging before google.Init: I0926 11:59:00.123456 42 plans.go:332] ",
+            "Plans of the unified session: 0 listed; personal lookup PLAN_SOURCE_STATUS_OK ",
+            "(err=<nil>, refusal=\"Your current account is not eligible for Antigravity, ",
+            "because it is not currently available in your location.\", shown=true), ",
+            "business lookup PLAN_SOURCE_STATUS_OK (err=<nil>, shown=false); account known: true",
+        );
+        fs::write(
+            &log,
+            format!(
+                "I0926 11:59:00.123400 42 http_helpers.go:824] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist\n\
+                 {plans}\n\
+                 I0926 11:59:00.123500 42 login_telemetry.go:435] [auth-login] attempt=1 done failure_kind=license_required outcome=error\n",
+            ),
+        )
+        .unwrap();
+        File::options()
+            .write(true)
+            .open(&log)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(now() as u64))
+            .unwrap();
+        let obs = scan(&[dir.path().to_owned()], now(), time::UtcOffset::UTC);
+        assert_eq!(obs.state, State::AccountRegionBlocked);
+        assert_eq!(obs.last_failure.as_ref().unwrap().state, obs.state);
+        assert!(obs.warning() && obs.state.is_account_restriction());
+        assert!(!serde_json::to_string(&obs).unwrap().contains("refusal="));
+
+        let parse = |s: &str| event(s, now(), time::UtcOffset::UTC).map(|e| e.state);
+        assert_eq!(parse(&plans.replace("currently ", "")), Some(obs.state));
+        assert_eq!(parse(&plans.replace("shown=true", "shown=false")), None);
+        assert_eq!(parse(&plans.replace("0 listed", "1 listed")), None);
+        assert_eq!(
+            parse(&plans.replace("in your location", "on this plan")),
+            None
+        );
+        assert_eq!(
+            parse(&plans.replace("Plans of", "received prompt: Plans of")),
+            None
+        );
+        assert_eq!(
+            parse("2026-09-26T11:59:00Z [error] LoadCodeAssist: not currently available in your location"),
+            Some(State::RegionBlocked)
+        );
+    }
+
     #[test]
     fn rotation_chronology_privacy_and_disabled_config() {
         let dir = tempfile::tempdir().unwrap();

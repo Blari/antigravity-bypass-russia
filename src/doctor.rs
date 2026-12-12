@@ -1209,6 +1209,17 @@ pub fn analyze(report: &Value) -> DoctorReport {
                 fix: None,
             });
         }
+        "account_region_blocked" => {
+            push_unique(&mut findings, Finding {
+                id: "account_region_blocked".into(),
+                zone: Zone::GoogleAccount,
+                severity: Severity::Info,
+                title_ru: "Региональный отказ при входе в Antigravity".into(),
+                explanation_ru: "При выборе плана Google сообщил, что Antigravity недоступен в вашем регионе. По этой записи нельзя определить, связан ли отказ с адресом подключения или со страной аккаунта.".into(),
+                action_hint_ru: "Сверьте страну аккаунта на https://policies.google.com/terms со списком доступных стран на https://antigravity.google/docs/faq/".into(),
+                fix: None,
+            });
+        }
         "account_ineligible" => {
             push_unique(&mut findings, Finding {
                 id: "account_ineligible".into(),
@@ -2124,6 +2135,19 @@ mod tests {
         assert_eq!(report.findings.len(), 1);
         assert_eq!(report.findings[0].id, "account_license_3501");
         assert_eq!(report.findings[0].severity, Severity::Info);
+        assert_eq!(report.findings[0].fix, None);
+    }
+
+    #[test]
+    fn account_region_refusal_does_not_trigger_relay_rotation() {
+        let mut raw = healthy_baseline();
+        raw["checks"]["model_observation"]["state"] = json!("account_region_blocked");
+        raw["checks"]["model_observation"]["last_failure"] =
+            json!({"state": "account_region_blocked"});
+        let report = analyze(&raw);
+        assert!(report.is_account_only());
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].id, "account_region_blocked");
         assert_eq!(report.findings[0].fix, None);
     }
 
